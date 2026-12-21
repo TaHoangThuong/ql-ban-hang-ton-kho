@@ -1,0 +1,21 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+
+# PHP / XAMPP local config & secrets
+php/config/db.local.php
+.env
+*.log
+
+# SQL Server backups & data files
+*.bak
+*.trn
+*.mdf
+*.ldf
+*.ndf
+
+# Word temp files
+~$*.docx
