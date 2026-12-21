@@ -1,3 +1,4 @@
+sql
 USE QL_BanHang_TonKho;
 GO
 
@@ -22,9 +23,8 @@ BEGIN
         BEGIN TRAN;
 
         DECLARE @TonHienTai INT;
-        DECLARE @GiaBan     DECIMAL(18,2);
+        DECLARE @GiaBan DECIMAL(18,2);
 
-        -- Khóa dòng sản phẩm để chống bán âm khi nhiều nhân viên tạo đơn cùng lúc
         SELECT @TonHienTai = SoLuongTon, @GiaBan = GiaBan
         FROM SanPham WITH (UPDLOCK, HOLDLOCK)
         WHERE MaSP = @MaSP AND TrangThai = 1;
@@ -37,17 +37,14 @@ BEGIN
 
         DECLARE @TongTien DECIMAL(18,2) = @GiaBan * @SoLuong;
 
-        -- 1. Tạo hóa đơn
         INSERT INTO HoaDon (MaKH, MaNV, NgayLap, TongTien, TrangThai)
         VALUES (@MaKH, @MaNV, GETDATE(), @TongTien, 'HOAN_TAT');
 
         SET @MaHDOut = SCOPE_IDENTITY();
 
-        -- 2. Thêm chi tiết hóa đơn
         INSERT INTO ChiTietHoaDon (MaHD, MaSP, SoLuong, DonGia)
         VALUES (@MaHDOut, @MaSP, @SoLuong, @GiaBan);
 
-        -- 3. Trừ tồn kho
         UPDATE SanPham
         SET SoLuongTon = SoLuongTon - @SoLuong
         WHERE MaSP = @MaSP;
@@ -58,8 +55,8 @@ BEGIN
         IF @@TRANCOUNT > 0
             ROLLBACK TRAN;
 
-        DECLARE @ErrMsg   NVARCHAR(4000) = ERROR_MESSAGE();
-        DECLARE @ErrState INT            = ERROR_STATE();
+        DECLARE @ErrMsg NVARCHAR(4000) = ERROR_MESSAGE();
+        DECLARE @ErrState INT = ERROR_STATE();
         THROW 50000, @ErrMsg, @ErrState;
     END CATCH
 END;
@@ -86,25 +83,25 @@ BEGIN
     BEGIN TRY
         BEGIN TRAN;
 
-        IF NOT EXISTS (SELECT 1 FROM SanPham WITH (UPDLOCK, HOLDLOCK) WHERE MaSP = @MaSP)
+        IF NOT EXISTS (
+            SELECT 1 FROM SanPham WITH (UPDLOCK, HOLDLOCK)
+            WHERE MaSP = @MaSP
+        )
             THROW 50012, N'Sản phẩm không tồn tại.', 1;
 
         DECLARE @TongTien DECIMAL(18,2) = @DonGiaNhap * @SoLuong;
 
-        -- 1. Tạo phiếu nhập
         INSERT INTO PhieuNhap (MaNV, NhaCungCap, NgayNhap, TongTien)
         VALUES (@MaNV, @NhaCungCap, GETDATE(), @TongTien);
 
         SET @MaPNOut = SCOPE_IDENTITY();
 
-        -- 2. Thêm chi tiết phiếu nhập
         INSERT INTO ChiTietPhieuNhap (MaPN, MaSP, SoLuong, DonGiaNhap)
         VALUES (@MaPNOut, @MaSP, @SoLuong, @DonGiaNhap);
 
-        -- 3. Cộng tồn kho và cập nhật giá vốn mới
         UPDATE SanPham
         SET SoLuongTon = SoLuongTon + @SoLuong,
-            GiaVon     = @DonGiaNhap
+            GiaVon = @DonGiaNhap
         WHERE MaSP = @MaSP;
 
         COMMIT TRAN;
@@ -113,9 +110,93 @@ BEGIN
         IF @@TRANCOUNT > 0
             ROLLBACK TRAN;
 
-        DECLARE @ErrMsg   NVARCHAR(4000) = ERROR_MESSAGE();
-        DECLARE @ErrState INT            = ERROR_STATE();
+        DECLARE @ErrMsg NVARCHAR(4000) = ERROR_MESSAGE();
+        DECLARE @ErrState INT = ERROR_STATE();
         THROW 50010, @ErrMsg, @ErrState;
+    END CATCH
+END;
+GO
+
+-- ==========================================================
+-- 3. sp_TaoHoaDonNhieuSP: Bán nhiều sản phẩm trong một hóa đơn
+-- ==========================================================
+CREATE OR ALTER PROCEDURE sp_TaoHoaDonNhieuSP
+    @MaKH INT = NULL,
+    @MaNV INT,
+    @DanhSachSP NVARCHAR(MAX),
+    @MaHDOut INT OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    BEGIN TRY
+        BEGIN TRAN;
+
+        -- Lưu danh sách sản phẩm trong giỏ hàng
+        DECLARE @ChiTiet TABLE (
+            MaSP INT PRIMARY KEY,
+            SoLuong INT NOT NULL
+        );
+
+        INSERT INTO @ChiTiet (MaSP, SoLuong)
+        SELECT MaSP, SoLuong
+        FROM OPENJSON(@DanhSachSP)
+        WITH (
+            MaSP INT '$.MaSP',
+            SoLuong INT '$.SoLuong'
+        );
+
+        -- Kiểm tra giỏ hàng
+        IF NOT EXISTS (SELECT 1 FROM @ChiTiet)
+            THROW 50020, N'Giỏ hàng đang trống.', 1;
+
+        IF EXISTS (SELECT 1 FROM @ChiTiet WHERE SoLuong <= 0)
+            THROW 50021, N'Số lượng phải lớn hơn 0.', 1;
+
+        -- Khóa và kiểm tra sản phẩm, tồn kho
+        IF EXISTS (
+            SELECT 1
+            FROM @ChiTiet c
+            LEFT JOIN SanPham sp WITH (UPDLOCK, HOLDLOCK)
+                ON sp.MaSP = c.MaSP AND sp.TrangThai = 1
+            WHERE sp.MaSP IS NULL
+               OR sp.SoLuongTon < c.SoLuong
+        )
+            THROW 50022, N'Sản phẩm không tồn tại hoặc không đủ tồn kho.', 1;
+
+        -- Tính tổng tiền hóa đơn
+        DECLARE @TongTien DECIMAL(18,2);
+
+        SELECT @TongTien = SUM(c.SoLuong * sp.GiaBan)
+        FROM @ChiTiet c
+        JOIN SanPham sp ON sp.MaSP = c.MaSP;
+
+        -- Tạo hóa đơn
+        INSERT INTO HoaDon (MaKH, MaNV, NgayLap, TongTien, TrangThai)
+        VALUES (@MaKH, @MaNV, GETDATE(), @TongTien, 'HOAN_TAT');
+
+        SET @MaHDOut = SCOPE_IDENTITY();
+
+        -- Thêm chi tiết hóa đơn
+        INSERT INTO ChiTietHoaDon (MaHD, MaSP, SoLuong, DonGia)
+        SELECT @MaHDOut, c.MaSP, c.SoLuong, sp.GiaBan
+        FROM @ChiTiet c
+        JOIN SanPham sp ON sp.MaSP = c.MaSP;
+
+        -- Trừ tồn kho tất cả sản phẩm
+        UPDATE sp
+        SET sp.SoLuongTon = sp.SoLuongTon - c.SoLuong
+        FROM SanPham sp
+        JOIN @ChiTiet c ON c.MaSP = sp.MaSP;
+
+        COMMIT TRAN;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0
+            ROLLBACK TRAN;
+
+        THROW;
     END CATCH
 END;
 GO
